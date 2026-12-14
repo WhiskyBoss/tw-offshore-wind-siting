@@ -1,0 +1,265 @@
+<!DOCTYPE html>
+<html lang="zh-Hant"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>離岸風場選址 Offshore Wind Siting</title>
+<style>
+*{box-sizing:border-box}body{margin:0;font-family:system-ui,-apple-system,"Noto Sans TC",sans-serif;background:#06181d;color:#e2f4f6}
+header{padding:22px 18px 8px;max-width:1100px;margin:auto}h1{margin:0;font-size:clamp(24px,5vw,40px)}h1 span{color:#2dd4bf}
+.sub{color:#9fc6cc;line-height:1.6}.badge{display:inline-block;background:#042f2e;color:#99f6e4;border:1px solid #2dd4bf;padding:3px 10px;border-radius:999px;font-size:13px;margin:6px 0}
+main{max-width:1100px;margin:auto;padding:12px 18px 30px;display:grid;grid-template-columns:1fr;gap:16px}
+@media(min-width:860px){main{grid-template-columns:360px 1fr}}
+.card{background:#0b2730;border:1px solid #164e5c;border-radius:16px;padding:16px;box-shadow:0 10px 30px rgba(0,0,0,.35)}
+label{display:block;margin:14px 0 4px;color:#bfe6ea;font-size:14px}input[type=range]{width:100%;accent-color:#2dd4bf}
+.val{color:#2dd4bf;font-weight:700}button{background:#0d9488;color:#fff;border:0;border-radius:10px;padding:11px 14px;font-weight:700;cursor:pointer;width:100%;margin-top:12px}
+button.alt{background:#123c47}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:10px}
+.stat{background:#082029;border:1px solid #164e5c;border-radius:12px;padding:12px}.stat b{font-size:21px;color:#5eead4;display:block}.stat small{color:#8fb8be}
+canvas{width:100%;height:auto;background:#052029;border-radius:12px;border:1px solid #164e5c}
+.note{color:#8fb8be;font-size:13px;line-height:1.7}
+footer{max-width:1100px;margin:auto;padding:0 18px 28px;color:#7ea6ac;font-size:13px;line-height:1.7}
+</style></head><body>
+<header><h1>🌬️ 離岸風場選址 <span>Offshore Wind Siting</span></h1>
+<div class="badge">⚠️ 示意場址，非官方規劃 — Schematic site, not an official plan</div>
+<p class="sub">台灣海峽示意場址的風機佈局最佳化：Jensen 尾流模型計算尾流損失，風玫瑰加權估算年發電量（AEP），海底電纜以最小生成樹（MST）連接至海上變電站。調整間距、排向與風況，比較發電量與電纜成本取捨。</p></header>
+<main>
+<section class="card"><h2>控制</h2>
+<label>風機列數（順風向） <span class="val" id="v-rows"></span></label><input id="rows" type="range" min="2" max="8" step="1" value="5">
+<label>風機行數（橫風向） <span class="val" id="v-cols"></span></label><input id="cols" type="range" min="2" max="8" step="1" value="6">
+<label>間距 <span class="val" id="v-spacing"></span> D（轉子直徑倍數）</label><input id="spacing" type="range" min="4" max="11" step="0.5" value="7">
+<label>佈局旋轉角 <span class="val" id="v-angle"></span>°</label><input id="angle" type="range" min="-40" max="40" step="5" value="0">
+<label>平均風速 <span class="val" id="v-wind"></span> m/s</label><input id="wind" type="range" min="6" max="13" step="0.5" value="9.5">
+<label>主風向 <span class="val" id="v-dir"></span>°（0=由西向東吹）</label><input id="dir" type="range" min="0" max="355" step="5" value="20">
+<label>單機容量 <span class="val" id="v-rated"></span> MW</label><input id="rated" type="range" min="4" max="15" step="1" value="8">
+<button id="btnOpt">🎯 搜尋最佳間距＋旋轉角（AEP − 電纜成本）</button>
+<button id="btnWide" class="alt">比較：間距拉到 10D</button>
+<p class="note">Jensen 模型：尾流速度虧損 δ=(1−√(1−Ct))/(1+2kx/D)²，尾流半徑隨下游距離線性擴張；多重尾流以平方和開根號疊加。功率曲線：切入 3、額定 12、切出 25 m/s。AEP 以 8 風向 × 風速分箱的示意風玫瑰加權。電纜 MST 以 Prim 演算法求解。</p>
+</section>
+<section style="display:grid;gap:16px">
+<div class="card"><h2>示意場址佈局（圓＝風機，線＝電纜 MST，黃方塊＝變電站）</h2><canvas id="map" width="720" height="520"></canvas></div>
+<div class="grid" id="stats"></div>
+<div class="card"><h2>間距取捨：尾流損失 vs 電纜長度</h2><canvas id="chart" width="720" height="260"></canvas>
+<p class="note">間距越大尾流損失越小、發電越多，但場址面積與海底電纜越長、成本越高——最佳點在兩者之間。</p></div>
+</section></main>
+<footer>免責聲明 Disclaimer：本頁為教育／示意用途，場址位置、風況、風機參數與成本皆為示意，非官方規劃、非任何政府機關或開發商之離岸風場選址，不構成投資或工程建議。實際規劃須經環評、海域使用與併網等正式程序。</footer>
+<script>
+"use strict";
+// ---------- Core pure logic ----------
+var ROTOR_D=160; // m, schematic
+var CT=0.8, WAKE_K=0.075; // thrust coeff, wake decay (offshore typical ~0.04-0.075)
+// Jensen velocity deficit at downstream distance x (m). 0 if x<=0.
+function jensenDeficit(x,D,Ct,k){
+  D=D||ROTOR_D;Ct=(Ct==null?CT:Ct);k=(k==null?WAKE_K:k);
+  if(x<=0)return 0;
+  var num=1-Math.sqrt(1-Ct);
+  var den=1+2*k*x/D;
+  return num/(den*den);
+}
+function wakeRadius(x,D,k){D=D||ROTOR_D;k=(k==null?WAKE_K:k);return D/2+k*Math.max(0,x);}
+// Power curve MW: cut-in 3, rated 12, cut-out 25, cubic in between
+function powerCurve(U,ratedMW){
+  ratedMW=ratedMW||8;
+  if(U<3||U>=25)return 0;
+  if(U>=12)return ratedMW;
+  var f=(U*U*U-27)/(1728-27);
+  return ratedMW*f;
+}
+// Grid layout in metres, rotated by angleDeg. Returns [{x,y}]
+function makeLayout(rows,cols,spacingD,angleDeg,D){
+  D=D||ROTOR_D;
+  var s=spacingD*D,a=(angleDeg||0)*Math.PI/180,cos=Math.cos(a),sin=Math.sin(a),pts=[];
+  for(var r=0;r<rows;r++)for(var c=0;c<cols;c++){
+    var lx=(c-(cols-1)/2)*s,ly=(r-(rows-1)/2)*s;
+    pts.push({x:lx*cos-ly*sin,y:lx*sin+ly*cos});
+  }
+  return pts;
+}
+// Effective wind speed at each turbine for wind blowing toward direction dirDeg
+// (0 = toward +x/east). Superposition: sqrt of sum of squared deficits, lateral
+// overlap weighted by simple inside-wake test (centre within wake radius + R).
+function effectiveSpeeds(pts,U0,dirDeg,D,Ct,k){
+  D=D||ROTOR_D;
+  var a=(dirDeg||0)*Math.PI/180,ux=Math.cos(a),uy=Math.sin(a);
+  return pts.map(function(p,i){
+    var sumSq=0;
+    pts.forEach(function(q,j){
+      if(i===j)return;
+      var dx=p.x-q.x,dy=p.y-q.y;
+      var downstream=dx*ux+dy*uy;           // >0 means p is downwind of q
+      if(downstream<=0)return;
+      var lateral=Math.abs(-dx*uy+dy*ux);
+      if(lateral<wakeRadius(downstream,D,k)+D/2){
+        var overlap=Math.max(0,1-lateral/(wakeRadius(downstream,D,k)+D/2));
+        var d=jensenDeficit(downstream,D,Ct,k)*overlap;
+        sumSq+=d*d;
+      }
+    });
+    return U0*(1-Math.min(0.95,Math.sqrt(sumSq)));
+  });
+}
+function farmPower(pts,U0,dirDeg,ratedMW){
+  var speeds=effectiveSpeeds(pts,U0,dirDeg);
+  var total=speeds.reduce(function(s,u){return s+powerCurve(u,ratedMW);},0);
+  var noWake=pts.length*powerCurve(U0,ratedMW);
+  return {powerMW:total,noWakeMW:noWake,wakeLossFrac:noWake?1-total/noWake:0,speeds:speeds};
+}
+// Schematic wind rose: 8 directions centred on mainDir, Weibull-ish speed bins
+// scaled by meanWind. Deterministic weights.
+function windRose(mainDir,meanWind){
+  var dirW=[0.34,0.20,0.12,0.07,0.05,0.06,0.07,0.09]; // offsets 0,45,...315
+  var bins=[[0.55,0.18],[0.85,0.30],[1.15,0.30],[1.5,0.16],[1.95,0.06]]; // [speedFactor,weight]
+  var out=[];
+  for(var d=0;d<8;d++)for(var b=0;b<bins.length;b++){
+    out.push({dir:(mainDir+d*45)%360,speed:meanWind*bins[b][0],weight:dirW[d]*bins[b][1]});
+  }
+  return out;
+}
+function annualEnergy(pts,mainDir,meanWind,ratedMW){
+  var rose=windRose(mainDir,meanWind),avg=0,avgNoWake=0;
+  rose.forEach(function(r){
+    var f=farmPower(pts,r.speed,r.dir,ratedMW);
+    avg+=r.weight*f.powerMW;avgNoWake+=r.weight*f.noWakeMW;
+  });
+  return {aepMWh:avg*8760,noWakeAepMWh:avgNoWake*8760,
+    wakeLossFrac:avgNoWake?1-avg/avgNoWake:0,avgPowerMW:avg,
+    capacityFactor:avg/(pts.length*(ratedMW||8))};
+}
+// Prim MST over points (metres). Returns {edges:[[i,j,len]...], totalLength}
+function mst(pts){
+  var n=pts.length;if(n<2)return {edges:[],totalLength:0};
+  var inTree=new Array(n).fill(false),best=new Array(n).fill(Infinity),from=new Array(n).fill(-1);
+  best[0]=0;var edges=[],total=0;
+  for(var iter=0;iter<n;iter++){
+    var u=-1,bv=Infinity;
+    for(var i=0;i<n;i++)if(!inTree[i]&&best[i]<bv){bv=best[i];u=i;}
+    if(u<0)break;
+    inTree[u]=true;
+    if(from[u]>=0){edges.push([from[u],u,bv]);total+=bv;}
+    for(var v=0;v<n;v++){
+      if(inTree[v]||v===u)continue;
+      var dx=pts[u].x-pts[v].x,dy=pts[u].y-pts[v].y,d=Math.sqrt(dx*dx+dy*dy);
+      if(d<best[v]){best[v]=d;from[v]=u;}
+    }
+  }
+  return {edges:edges,totalLength:total};
+}
+function mstWeight(pts){return mst(pts).totalLength;}
+// Cable network: turbines + substation offset to the east (shore side)
+function cableNetwork(pts){
+  var maxX=Math.max.apply(null,pts.map(function(p){return p.x;}));
+  var sub={x:maxX+2500,y:0};
+  var all=pts.concat([sub]);
+  var tree=mst(all);
+  return {substation:sub,edges:tree.edges,totalLength:tree.totalLength,points:all};
+}
+// Search spacing x angle maximising AEP value minus annualised cable cost
+function optimizeLayout(rows,cols,mainDir,meanWind,ratedMW){
+  var best=null;
+  for(var s=4;s<=11;s+=0.5){
+    for(var a=-40;a<=40;a+=5){
+      var pts=makeLayout(rows,cols,s,a);
+      var e=annualEnergy(pts,mainDir,meanWind,ratedMW);
+      var cableKm=cableNetwork(pts).totalLength/1000;
+      var score=e.aepMWh*2200-cableKm*9000000; // NT$: energy value - annualised cable (示意)
+      if(!best||score>best.score)best={spacingD:s,angleDeg:a,score:score,aepMWh:e.aepMWh,
+        wakeLossFrac:e.wakeLossFrac,cableKm:cableKm};
+    }
+  }
+  return best;
+}
+// ---------- UI ----------
+var state={};
+function $(id){return document.getElementById(id);}
+function params(){return {rows:+$("rows").value,cols:+$("cols").value,spacing:+$("spacing").value,
+  angle:+$("angle").value,wind:+$("wind").value,dir:+$("dir").value,rated:+$("rated").value};}
+function render(){
+  var p=params();
+  $("v-rows").textContent=p.rows;$("v-cols").textContent=p.cols;$("v-spacing").textContent=p.spacing;
+  $("v-angle").textContent=p.angle;$("v-wind").textContent=p.wind;$("v-dir").textContent=p.dir;$("v-rated").textContent=p.rated;
+  var pts=makeLayout(p.rows,p.cols,p.spacing,p.angle);
+  var e=annualEnergy(pts,p.dir,p.wind,p.rated);
+  var cable=cableNetwork(pts);
+  var inst=farmPower(pts,p.wind,p.dir,p.rated);
+  function stat(b,s){return '<div class="stat"><b>'+b+'</b><small>'+s+'</small></div>';}
+  $("stats").innerHTML=
+    stat(pts.length+" 台 / "+(pts.length*p.rated)+" MW","風機數 / 裝置容量")+
+    stat((e.aepMWh/1000).toFixed(1)+" GWh","年發電量 AEP（示意）")+
+    stat(Math.round(e.capacityFactor*100)+"%","容量因數")+
+    stat((e.wakeLossFrac*100).toFixed(1)+"%","尾流損失（年均）")+
+    stat((cable.totalLength/1000).toFixed(1)+" km","電纜 MST 總長")+
+    stat(inst.powerMW.toFixed(1)+" MW","主風向下即時出力");
+  drawMap(pts,cable,inst,p);drawChart(p);
+  state.last={pts:pts,energy:e,cable:cable,params:p};
+}
+function drawMap(pts,cable,inst,p){
+  var cv=$("map");if(!cv)return;var ctx=null;try{ctx=cv.getContext("2d");}catch(e){}
+  if(!ctx)return;
+  ctx.clearRect(0,0,720,520);
+  // sea gradient bands + schematic coastline on east
+  for(var i=0;i<8;i++){ctx.fillStyle="rgba(45,212,191,"+(0.02+i*0.012)+")";ctx.fillRect(0,i*65,720,65);}
+  ctx.fillStyle="#134e4a";ctx.beginPath();ctx.moveTo(660,0);
+  ctx.bezierCurveTo(620,140,640,300,600,520);ctx.lineTo(720,520);ctx.lineTo(720,0);ctx.closePath();ctx.fill();
+  ctx.fillStyle="#99f6e4";ctx.font="13px sans-serif";ctx.fillText("台灣本島（示意）",632,40);
+  ctx.fillText("台灣海峽（示意場址）",24,32);
+  var all=cable.points;
+  var xs=all.map(function(q){return q.x;}),ys=all.map(function(q){return q.y;});
+  var minX=Math.min.apply(null,xs),maxX=Math.max.apply(null,xs);
+  var minY=Math.min.apply(null,ys),maxY=Math.max.apply(null,ys);
+  var sc=Math.min(560/Math.max(1,maxX-minX),430/Math.max(1,maxY-minY));
+  var px=function(q){return 50+(q.x-minX)*sc;},py=function(q){return 470-(q.y-minY)*sc;};
+  ctx.strokeStyle="rgba(250,204,21,0.75)";ctx.lineWidth=2;
+  cable.edges.forEach(function(ed){
+    ctx.beginPath();ctx.moveTo(px(all[ed[0]]),py(all[ed[0]]));
+    ctx.lineTo(px(all[ed[1]]),py(all[ed[1]]));ctx.stroke();
+  });
+  pts.forEach(function(q,i){
+    var f=powerCurve(inst.speeds[i],p.rated)/p.rated;
+    ctx.fillStyle="rgba(45,212,191,"+(0.25+0.75*f)+")";
+    ctx.beginPath();ctx.arc(px(q),py(q),8,0,7);ctx.fill();
+    ctx.strokeStyle="#e2f4f6";ctx.lineWidth=1.5;ctx.stroke();
+    ctx.beginPath();ctx.moveTo(px(q),py(q));ctx.lineTo(px(q),py(q)-13);ctx.stroke();
+  });
+  var sub=cable.substation;
+  ctx.fillStyle="#facc15";ctx.fillRect(px(sub)-8,py(sub)-8,16,16);
+  ctx.fillStyle="#e2f4f6";ctx.fillText("變電站",px(sub)-16,py(sub)+26);
+  // wind arrow
+  var a=p.dir*Math.PI/180;
+  ctx.strokeStyle="#5eead4";ctx.lineWidth=3;ctx.beginPath();
+  ctx.moveTo(60,480);ctx.lineTo(60+Math.cos(a)*46,480-Math.sin(a)*46);ctx.stroke();
+  ctx.fillStyle="#5eead4";ctx.fillText("主風向",24,505);
+}
+function drawChart(p){
+  var cv=$("chart");if(!cv)return;var ctx=null;try{ctx=cv.getContext("2d");}catch(e){}
+  if(!ctx)return;
+  ctx.clearRect(0,0,720,260);
+  var rows=[];
+  for(var s=4;s<=11;s+=0.5){
+    var pts=makeLayout(p.rows,p.cols,s,p.angle);
+    rows.push({s:s,loss:annualEnergy(pts,p.dir,p.wind,p.rated).wakeLossFrac,
+      cable:cableNetwork(pts).totalLength/1000});
+  }
+  var maxLoss=Math.max.apply(null,rows.map(function(r){return r.loss;}))||1;
+  var maxCable=Math.max.apply(null,rows.map(function(r){return r.cable;}))||1;
+  ctx.strokeStyle="#164e5c";ctx.beginPath();ctx.moveTo(55,15);ctx.lineTo(55,225);ctx.lineTo(700,225);ctx.stroke();
+  function line(key,max,color){
+    ctx.strokeStyle=color;ctx.lineWidth=3;ctx.beginPath();
+    rows.forEach(function(r,i){var x=55+(r.s-4)/7*630,y=225-r[key]/max*195;i?ctx.lineTo(x,y):ctx.moveTo(x,y);});ctx.stroke();
+  }
+  line("loss",maxLoss,"#fb7185");line("cable",maxCable,"#facc15");
+  ctx.font="13px sans-serif";ctx.fillStyle="#fb7185";ctx.fillText("尾流損失",60,28);
+  ctx.fillStyle="#facc15";ctx.fillText("電纜長度",140,28);
+  ctx.fillStyle="#e2f4f6";ctx.fillText("4D",50,245);ctx.fillText("11D",665,245);
+}
+["rows","cols","spacing","angle","wind","dir","rated"].forEach(function(id){$(id).addEventListener("input",render);});
+$("btnWide").addEventListener("click",function(){$("spacing").value=10;render();});
+$("btnOpt").addEventListener("click",function(){
+  var p=params();
+  var best=optimizeLayout(p.rows,p.cols,p.dir,p.wind,p.rated);
+  $("spacing").value=best.spacingD;$("angle").value=best.angleDeg;
+  state.best=best;render();
+});
+render();
+window.__app={ROTOR_D:ROTOR_D,jensenDeficit:jensenDeficit,wakeRadius:wakeRadius,
+  powerCurve:powerCurve,makeLayout:makeLayout,effectiveSpeeds:effectiveSpeeds,
+  farmPower:farmPower,windRose:windRose,annualEnergy:annualEnergy,mst:mst,
+  mstWeight:mstWeight,cableNetwork:cableNetwork,optimizeLayout:optimizeLayout,
+  state:state,params:params,render:render};
+</script></body></html>
